@@ -1,4 +1,4 @@
-/* Ward — the page is built from a recorded run. Nothing here is invented. */
+/* Ward, the page is built from a recorded run. Nothing here is invented. */
 (function () {
   "use strict";
   var W = window.WARD;
@@ -12,13 +12,16 @@
 
   $("version").textContent = W.version;
   $("footKernel").textContent = "linux " + W.kernel + " · " + W.arch;
+  $("footDate").textContent = W.captured.date;
+  $("traceKernel").textContent = "kernel " + W.kernel + " · " + W.arch;
+  $("stepCount").textContent = String(W.counts.steps);
 
   /* ---- hero stats ---- */
   var stats = [
-    [W.timing.wall_ms.median.toFixed(2), "ms", "median wall time per run"],
-    [String(W.runs.basic.length), "", "recorded steps"],
-    ["5", "", "namespaces per container"],
-    ["0", "", "capabilities left at exec"]
+    [W.timing.wall_ms.median.toFixed(2), "ms", "median wall time"],
+    [String(W.counts.steps), "", "recorded steps"],
+    [String(W.counts.namespaces), "", "namespaces"],
+    ["0", "", "capabilities left"]
   ];
   $("stats").innerHTML = stats.map(function (s) {
     return "<div><dt>" + s[2] + "</dt><dd>" + s[0] + "<span>" + s[1] + "</span></dd></div>";
@@ -37,48 +40,30 @@
   var maxUs = Math.max.apply(null, steps.map(function (s) { return s.us; }));
   var current = 0;
 
-  var runbar = $("runbar");
-  runbar.innerHTML = steps.map(function (s, i) {
+  $("runbar").innerHTML = steps.map(function (s, i) {
     var h = Math.round(8 + 38 * Math.sqrt(s.us / maxUs));
     return '<button type="button" data-i="' + i + '" aria-selected="' + (i === 0) + '"' +
       ' class="' + (s.ok ? "" : "is-failed") + '" style="height:' + h + 'px"' +
+      ' aria-label="' + esc(s.name + ", " + fmt(s.us)) + '"' +
       ' title="' + esc(s.name + " · " + fmt(s.us)) + '"></button>';
   }).join("");
 
   $("steps").innerHTML = steps.map(function (s, i) {
-    return '<li><button type="button" role="tab" data-i="' + i + '" aria-selected="' + (i === 0) + '"' +
+    return '<li><button type="button" data-i="' + i + '" aria-selected="' + (i === 0) + '"' +
       ' class="' + (s.ok ? "" : "failed") + '">' +
       '<span class="i">' + String(i + 1).padStart(2, "0") + "</span>" +
       '<span class="n">' + esc(s.name) + '<span class="phase">' + esc(s.phase) + "</span></span>" +
       '<span class="t">' + fmt(s.us) + "</span></button></li>";
   }).join("");
 
-  function codeHTML(snippet, needleHint) {
+  function codeHTML(snippet) {
     var lines = snippet.code.split("\n");
     var start = snippet.first;
     return lines.map(function (line, i) {
-      var isHl = needleHint && line.indexOf(needleHint) >= 0;
-      var cls = isHl ? ' class="hl"' : "";
+      var cls = (start + i) === snippet.line ? ' class="hl"' : "";
       return "<span" + cls + '><span class="ln">' + (start + i) + "</span>" + esc(line) + "</span>";
     }).join("\n");
   }
-
-  var HINTS = {
-    "clone namespaces": "Cloneflags",
-    "resolve rootfs": "os.Stat",
-    "cgroup create": "os.Mkdir",
-    "pid namespace": "pid namespace",
-    "mount propagation": "MS_PRIVATE",
-    "bind rootfs": "MS_BIND",
-    "pivot_root": "PivotRoot",
-    "detach old root": "MNT_DETACH",
-    "mount /tmp": '"/tmp"',
-    "mount /proc": '"proc"',
-    "procfs unavailable": "procfs unavailable",
-    "set hostname": "Sethostname",
-    "drop capabilities": "SYS_CAPSET",
-    "wait for container": "cmd.Wait"
-  };
 
   function render(i) {
     current = i;
@@ -90,12 +75,18 @@
     $("detailTime").textContent = fmt(s.us) + " · " + s.phase + (s.ok ? "" : " · failed");
     $("detailWhat").textContent = s.what || "";
     if (s.snippet) {
+      $("detailCode").classList.remove("is-empty");
       $("codeFile").textContent = s.snippet.file;
       $("codeLine").textContent = "line " + s.snippet.line;
-      $("codeBody").innerHTML = codeHTML(s.snippet, HINTS[s.name]);
+      $("codeBody").innerHTML = codeHTML(s.snippet);
+    } else {
+      $("detailCode").classList.add("is-empty");
+      $("codeFile").textContent = "";
+      $("codeLine").textContent = "";
+      $("codeBody").innerHTML = "";
     }
     var obs = "recorded: " + s.detail;
-    if (s.note) obs += " — " + s.note;
+    if (s.note) obs += " · " + s.note;
     $("detailObs").innerHTML = "<b>trace</b> " + esc(obs);
   }
 
@@ -111,13 +102,17 @@
 
   /* ---- host vs container ---- */
   var f = W.demo.facts;
+  var waitStep = W.runs.basic.filter(function (s) { return s.name === "wait for container"; })[0];
+  var hostIfaces = W.net.host.join(", ");
+  var sameNet = W.net.host.join(",") === W.net.container.join(",");
   var rows = [
-    ["process id", "pid " + W.runs.basic.filter(function (s) { return s.name === "wait for container"; }).map(function (s) { return s.detail.replace("pid ", ""); })[0] + " (the ward process)", "pid " + f.pid + " (top of its own tree)"],
+    ["process id", "pid " + (waitStep ? waitStep.detail.replace("pid ", "") : "?") + " (the ward process)", "pid " + f.pid + " (top of its own tree)"],
     ["hostname", W.captured.host, f.hostname],
     ["uid", W.captured.hostuid, f.uid + " (mapped from the host user)"],
     ["capabilities", "whatever the shell had", "CapEff " + f.cap_effective],
     ["/tmp", "the host's /tmp", f.tmp_private === "true" ? "a private tmpfs (statfs magic 0x01021994)" : "not private"],
     ["/proc", "the host's procfs", f.proc_mounted === "true" ? "its own procfs" : "not mounted: the host refused mount(2)"],
+    ["network", hostIfaces, sameNet ? "the same " + W.net.container.length + " interfaces: no network namespace" : "its own interfaces"],
     ["namespaces", "the host's", "user · pid · uts · mount · ipc"]
   ];
   $("compare").querySelector("tbody").innerHTML = rows.map(function (r) {
@@ -145,31 +140,53 @@
   useEl.addEventListener("input", calc);
   calc();
 
-  /* ---- refusal excerpt + trace line ---- */
+  /* ---- the limits run: what was asked for, and what happened ---- */
+  var limits = W.limits || { requested: {}, applied: false };
+  var asked = Object.keys(limits.requested || {}).sort().map(function (k) {
+    var v = limits.requested[k];
+    if (k === "memory.max" && /^[0-9]+$/.test(v)) {
+      v = (v / 1048576).toFixed(0) + " MB (" + v + " bytes)";
+    }
+    return k + "=" + v;
+  }).join(", ");
   var limitStep = W.runs.limits.filter(function (s) { return s.name === "cgroup create"; })[0];
-  if (limitStep && limitStep.snippet) {
-    $("refuseBody").innerHTML = codeHTML(limitStep.snippet, "os.Mkdir");
-    $("refuseFile").textContent = limitStep.snippet.file + " · line " + limitStep.snippet.line;
+  var wrote = W.runs.limits.filter(function (s) { return s.name === "memory.max"; })[0];
+
+  $("refuseIntro").textContent = limits.applied
+    ? "On this host the cgroup directory was writable, so every limit below took effect before the payload was released."
+    : "On this host the cgroup directory is not delegated, so the write fails. Ward records the refusal, marks the step failed, and still runs the payload, because the alternative is a container that will not start on a machine where the limit is optional.";
+  $("refuseExit").textContent = limits.applied
+    ? "Requested " + asked + "; applied: yes. The payload ran with those limits in force."
+    : "Requested " + asked + "; applied: no. The run exited 125, not 0, so a script cannot mistake it for a limited run.";
+
+  var excerptStep = limitStep || wrote;
+  if (excerptStep && excerptStep.snippet) {
+    $("refuseBody").innerHTML = codeHTML(excerptStep.snippet);
+    $("refuseFile").textContent = excerptStep.snippet.file + " · line " + excerptStep.snippet.line;
   }
   if (limitStep) {
-    $("refuseTrace").innerHTML = "<b>trace</b> " + esc(limitStep.name + " → " + (limitStep.ok ? "ok" : "failed") + ": " + limitStep.detail + (limitStep.note ? " — " + limitStep.note : ""));
+    $("refuseTrace").innerHTML = "<b>trace</b> " + esc(limitStep.name + " → " + (limitStep.ok ? "ok" : "failed") + ": " + limitStep.detail + (limitStep.note ? " · " + limitStep.note : ""));
   }
 
   /* ---- what it is not ---- */
   var nots = [
     ["Not a Docker replacement", "No images, no registry, no layers, no overlayfs. You hand ward a directory; it becomes the container's root."],
-    ["No network by default", "Pass --net and you get an empty network namespace with loopback down and no DNS. There is no CNI, no veth pair, no port mapping."],
+    ["The host's network, unless you ask", "Ward creates no network namespace by default, so the payload joins the host's stack and can reach anything the host can, loopback services included. Pass --net for an empty namespace with loopback down and no DNS. There is no CNI, no veth pair, no port mapping."],
     ["No syscall filter", "Capabilities are not seccomp. Ward does not install a seccomp profile or an LSM policy, so the syscall surface is the kernel's full one."],
     ["One uid, not a range", "The container's root is mapped to the single host uid that started it. Subuid ranges, and therefore rootless multi-user containers, are out of scope."],
-    ["Limits need delegation", "cgroup v2 writes require a delegated subtree. When the host refuses, ward records the refusal rather than reporting a limit it did not set."],
+    ["The payload is PID 1, with the rules that follow", "An unhandled signal sent from inside the container does not kill it, and nothing reaps its orphans: a payload that forks has to wait on its own children. ward --timeout kills the container from the host, where PID 1 is killable."],
+    ["Limits need delegation", "cgroup v2 writes require a delegated subtree. When the host refuses, ward records the refusal, exits 125 and names the failed write in the trace."],
     ["No security claim", "This is a study of the mechanism, built to be read. Use a hardened runtime for anything that matters."]
   ];
   $("nots").innerHTML = nots.map(function (n, i) {
     return '<li><span class="n">' + String(i + 1).padStart(2, "0") + "</span><div><h3>" + esc(n[0]) + "</h3><p>" + esc(n[1]) + "</p></div></li>";
   }).join("");
 
+  /* ---- the trace itself ---- */
+  if ($("traceBody")) $("traceBody").textContent = W.traceExcerpt;
+
   /* ---- reveal ---- */
-  var targets = document.querySelectorAll(".chapter, .hero__text, .terminal, .compare, .split, .nots, .code--wide");
+  var targets = document.querySelectorAll(".chapter, .hero__text, .terminal, .compare, .split, .nots, .code--wide, .trace");
   if ("IntersectionObserver" in window) {
     var io = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) {
