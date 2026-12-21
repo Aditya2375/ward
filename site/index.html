@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ward — a container runtime from scratch</title>
+<meta name="description" content="Ward builds a container from scratch in Go: user, PID, UTS, mount and IPC namespaces, pivot_root, a private /tmp, cgroup v2 limits and a full capability drop, with every step timed.">
+<meta name="color-scheme" content="light">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Instrument+Serif:ital@0;1&family=Newsreader:ital,opsz,wght@0,6..72,300..600;1,6..72,300..500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="masthead">
+  <div class="shell masthead__inner">
+    <span class="mark">Ward <span class="mark__version" id="version">1.0.0</span></span>
+    <span class="masthead__line">a container runtime from scratch</span>
+    <a class="masthead__link" href="https://github.com/Aditya2375/ward" rel="noopener">source ↗</a>
+  </div>
+</header>
+
+<main>
+  <section class="hero shell">
+    <div class="hero__text">
+      <p class="kicker">clone(2) · pivot_root(2) · cgroup v2 · capset(2)</p>
+      <h1>A container is <em>five flags</em> and one syscall.</h1>
+      <p class="lede">
+        Ward is a container runtime written from scratch in Go, with nothing hidden behind Docker.
+        It clones a process into its own user, PID, UTS, mount and IPC namespaces, pivots it into a
+        root filesystem, mounts a private <code>/tmp</code>, drops every capability it holds, and
+        executes the payload as PID&nbsp;1. Every step is timed, and every number on this page came
+        from a real run on a real kernel.
+      </p>
+      <dl class="stats" id="stats"></dl>
+    </div>
+    <figure class="terminal" aria-label="What the payload reported about itself">
+      <div class="terminal__bar"><span></span><span></span><span></span><em>ward-demo, inside the container</em></div>
+      <pre class="terminal__body" id="terminal"></pre>
+      <figcaption>The payload's own report, unedited. It read each value from the kernel: <code>capget(2)</code>, <code>statfs(2)</code>, <code>gethostname(2)</code>.</figcaption>
+    </figure>
+  </section>
+
+  <section class="chapter shell" id="run">
+    <header class="chapter__head">
+      <span class="chapter__num">01</span>
+      <div>
+        <h2>The run, step by step</h2>
+        <p class="chapter__sub">Fourteen recorded steps, ordered as the kernel performed them. Pick a step; the code on the right is the code that ran, quoted from the file at the line shown.</p>
+      </div>
+    </header>
+    <div class="runbar" id="runbar" aria-hidden="true"></div>
+    <div class="player">
+      <ol class="steps" id="steps" role="tablist" aria-label="Recorded steps"></ol>
+      <div class="detail" id="detail">
+        <div class="detail__head">
+          <h3 id="detailTitle"></h3>
+          <span class="detail__time" id="detailTime"></span>
+        </div>
+        <p class="detail__what" id="detailWhat"></p>
+        <div class="code">
+          <div class="code__bar"><span id="codeFile"></span><span id="codeLine"></span></div>
+          <pre id="codeBody"></pre>
+        </div>
+        <p class="detail__obs" id="detailObs"></p>
+        <p class="hint">Use <kbd>←</kbd> <kbd>→</kbd> to walk the run.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter shell" id="proof">
+    <header class="chapter__head">
+      <span class="chapter__num">02</span>
+      <div>
+        <h2>What the payload can see</h2>
+        <p class="chapter__sub">The same process, measured from both sides. The host column is the machine that started it; the container column is what the payload reported about itself after the pivot.</p>
+      </div>
+    </header>
+    <table class="compare" id="compare">
+      <thead><tr><th>fact</th><th>on the host</th><th>inside the container</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="footnote">No value in this table is a promise from the code. Each one was read by the payload with <code>gethostname(2)</code>, <code>getpid(2)</code>, <code>capget(2)</code> or <code>statfs(2)</code>, or by the host with <code>uname(2)</code> and <code>getuid(2)</code>.</p>
+  </section>
+
+  <section class="chapter shell" id="limits">
+    <header class="chapter__head">
+      <span class="chapter__num">03</span>
+      <div>
+        <h2>Limits, and what happens when they are refused</h2>
+        <p class="chapter__sub">A container is also a cgroup. Ward writes <code>memory.max</code>, <code>pids.max</code> and <code>cpu.max</code> into a cgroup v2 directory it creates for the container, then attaches the PID.</p>
+      </div>
+    </header>
+    <div class="split">
+      <div class="calc">
+        <label class="calc__row">
+          <span>memory.max</span>
+          <input id="memMax" type="range" min="16" max="512" step="8" value="64">
+          <output id="memMaxOut">64 MB</output>
+        </label>
+        <label class="calc__row">
+          <span>payload working set</span>
+          <input id="memUse" type="range" min="8" max="512" step="4" value="48">
+          <output id="memUseOut">48 MB</output>
+        </label>
+        <p class="calc__verdict" id="calcVerdict"></p>
+        <p class="calc__note">cgroup v2 counts page cache against <code>memory.max</code> and reclaims it before it kills anything, so a workload that reads a lot of files can run close to the limit without dying. The number above is arithmetic on the two sliders, not a measurement.</p>
+      </div>
+      <div class="refusal">
+        <h3>The honest case</h3>
+        <p>On this host the cgroup directory is not delegated, so the write fails. Ward records the refusal, marks the step failed, and keeps going — a limit that silently did not apply would be worse than no limit.</p>
+        <div class="code code--small">
+          <div class="code__bar"><span id="refuseFile">cgroup.go</span><span></span></div>
+          <pre id="refuseBody"></pre>
+        </div>
+        <p class="refusal__trace" id="refuseTrace"></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter shell" id="not">
+    <header class="chapter__head">
+      <span class="chapter__num">04</span>
+      <div>
+        <h2>What ward is not</h2>
+        <p class="chapter__sub">The point of writing the runtime yourself is knowing exactly where the floor is. These are the parts ward does not have, and will not pretend to have.</p>
+      </div>
+    </header>
+    <ul class="nots" id="nots"></ul>
+  </section>
+
+  <section class="chapter shell" id="use">
+    <header class="chapter__head">
+      <span class="chapter__num">05</span>
+      <div>
+        <h2>Run it</h2>
+        <p class="chapter__sub">Go 1.24 or newer, Linux, and a kernel with unprivileged user namespaces. No root, no daemon, no image registry.</p>
+      </div>
+    </header>
+    <div class="code code--wide">
+      <div class="code__bar"><span>shell</span><span></span></div>
+      <pre>git clone https://github.com/Aditya2375/ward &amp;&amp; cd ward
+make rootfs                       <span class="c"># builds ward and a rootfs with the demo payload</span>
+./bin/ward run --rootfs /tmp/ward-rootfs --hostname ward-demo \
+  --memory 64M --pids 32 --cpu 50000/100000 --trace /tmp/trace.json
+
+go test ./...                     <span class="c"># unit tests, plus one that runs a real container</span></pre>
+    </div>
+    <p class="footnote">The integration test builds the payload, assembles a rootfs in a temp directory, runs ward, and asserts on what the payload reported: PID 1, its own hostname, a zeroed capability set, a private <code>/tmp</code>. It skips itself, loudly, on a host that forbids user namespaces.</p>
+  </section>
+</main>
+
+<footer class="footer shell">
+  <div class="footer__row">
+    <span>MIT © 2026 Aditya Kulkarni</span>
+    <span id="footKernel"></span>
+    <a href="https://github.com/Aditya2375/ward" rel="noopener">github.com/Aditya2375/ward</a>
+  </div>
+  <p class="footer__note">Traces captured 21 December 2026. Timings are wall clock on one machine and will differ on yours; the step order will not.</p>
+</footer>
+
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
