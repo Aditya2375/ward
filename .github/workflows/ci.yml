@@ -1,0 +1,26 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+      - name: vet
+        run: go vet ./...
+      - name: test
+        run: go test ./... -v
+      - name: allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: integration (real namespaces)
+        run: go test -run TestRunIsolatesThePayload -v ./...
+      - name: build
+        run: CGO_ENABLED=0 go build -trimpath -o bin/ward . && ./bin/ward version
