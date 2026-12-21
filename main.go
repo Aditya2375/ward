@@ -9,32 +9,34 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Aditya2375/ward/internal/trace"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "__init":
-			if err := runInit(os.Args[2:]); err != nil {
-				fmt.Fprintln(os.Stderr, "ward: init:", err)
-				os.Exit(1)
-			}
-			return
-		case "version":
+			os.Exit(runInit(os.Args[2:]))
+		case "version", "--version", "-v":
 			fmt.Println("ward", version)
 			return
 		case "help", "-h", "--help":
 			usage()
 			return
 		}
+	}
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
 	}
 	os.Exit(run(os.Args[1:]))
 }
@@ -51,10 +53,23 @@ flags
   --pids N         cgroup v2 pids.max
   --cpu Q/P        cgroup v2 cpu.max, e.g. 50000/100000
   --net            create a network namespace (loopback stays down)
+  --copy-rootfs    copy the rootfs into a tmpfs ward owns instead of bind mounting it
   --keep-caps      do not drop capabilities before exec
   --trace PATH     write the run trace as JSON to PATH
+  --timeout DUR    kill the container after DUR, e.g. 30s (default: wait forever)
 
 Every step is timed and recorded; the trace is the point.
+
+exit status
+  0    the payload exited 0 and every requested limit was applied
+  N    the payload's own exit status
+  2    bad arguments
+  125  the payload ran, but a requested cgroup limit was not applied
+  126  the payload exists but could not be executed
+  127  the payload was not found inside the container
+  128+N the payload died from signal N
+  130  ward was interrupted and killed the container
+  137  the container hit --timeout
 `)
 }
 
@@ -70,6 +85,7 @@ func run(args []string) int {
 	copyRootfs := fs.Bool("copy-rootfs", false, "copy the rootfs into a tmpfs ward owns instead of bind mounting it")
 	keepCaps := fs.Bool("keep-caps", false, "keep capabilities")
 	tracePath := fs.String("trace", "", "write the run trace as JSON here")
+	timeout := fs.Duration("timeout", 0, "kill the container after this long; 0 waits forever")
 	if len(args) > 0 && args[0] == "run" {
 		args = args[1:]
 	}
@@ -78,6 +94,16 @@ func run(args []string) int {
 	}
 	if *rootfs == "" {
 		fmt.Fprintln(os.Stderr, "ward: --rootfs is required")
+		usage()
+		return 2
+	}
+	if *timeout < 0 {
+		fmt.Fprintln(os.Stderr, "ward: --timeout cannot be negative")
+		return 2
+	}
+	limits := limitSpec{memory: *memory, pids: *pids, cpu: *cpu}
+	if err := limits.validate(); err != nil {
+		fmt.Fprintln(os.Stderr, "ward:", err)
 		return 2
 	}
 	command := fs.Args()
@@ -93,6 +119,9 @@ func run(args []string) int {
 		if err != nil {
 			return err
 		}
+		if p == "/" {
+			return errors.New("refusing to pivot into /: that is the host, not a container rootfs")
+		}
 		st, err := os.Stat(p)
 		if err != nil {
 			return err
@@ -107,21 +136,34 @@ func run(args []string) int {
 		return fail(rec, *tracePath, "rootfs: "+err.Error())
 	}
 
-	// The child cannot write to /tmp: ward mounts a private tmpfs there. Its
-	// trace comes back over an inherited pipe instead.
-	pipeR, pipeW, err := os.Pipe()
+	// The child cannot write to /tmp: ward mounts a private tmpfs there, so its
+	// trace comes back over an inherited pipe. A second pipe holds the child at
+	// the door until the cgroup is in place, so no payload code runs before its
+	// limits do.
+	traceR, traceW, err := os.Pipe()
 	if err != nil {
 		return fail(rec, *tracePath, "pipe: "+err.Error())
 	}
-	defer pipeR.Close()
+	defer traceR.Close()
+	syncR, syncW, err := os.Pipe()
+	if err != nil {
+		return fail(rec, *tracePath, "pipe: "+err.Error())
+	}
+	defer syncR.Close()
 
 	self, err := os.Executable()
 	if err != nil {
 		return fail(rec, *tracePath, "executable: "+err.Error())
 	}
-	initArgs := []string{"__init", "--rootfs", abs, "--hostname", *hostname, "--trace-fd", "3"}
+	initArgs := []string{"__init", "--rootfs", abs, "--hostname", *hostname, "--trace-fd", "3", "--sync-fd", "4"}
+	staging := ""
 	if *copyRootfs {
-		initArgs = append(initArgs, "--copy-rootfs")
+		dir, err := os.MkdirTemp("", "ward-root-")
+		if err != nil {
+			return fail(rec, *tracePath, "staging: "+err.Error())
+		}
+		staging = dir
+		initArgs = append(initArgs, "--copy-rootfs", "--staging", dir)
 	}
 	if *keepCaps {
 		initArgs = append(initArgs, "--keep-caps")
@@ -132,7 +174,7 @@ func run(args []string) int {
 	cmd := exec.Command(self, initArgs...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = os.Environ()
-	cmd.ExtraFiles = []*os.File{pipeW}
+	cmd.ExtraFiles = []*os.File{traceW, syncR}
 
 	cloneFlags := uintptr(syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWUTS |
 		syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC)
@@ -162,35 +204,24 @@ func run(args []string) int {
 		return fail(rec, *tracePath, "clone: "+err.Error())
 	}
 
-	applyCgroup(rec, childPID, *memory, *pids, *cpu)
+	applied := applyCgroup(rec, childPID, limits)
 
-	waitErr := rec.Do("host", "wait for container", "pid "+itoa(childPID), func() error { return cmd.Wait() })
-	pipeW.Close()
+	// Release the container. From here the payload runs with its limits in
+	// force; if the parent died first the pipe is closed and the child says so
+	// in its trace rather than hanging.
+	_, _ = syncW.Write([]byte{1})
+	syncW.Close()
 
-	combined := rec.Trace()
-	if t, err := trace.ReadStream(pipeR); err == nil {
-		if os.Getenv("WARD_DEBUG") != "" {
-			fmt.Fprintf(os.Stderr, "ward: child steps=%d\n", len(t.Steps))
-		}
-		merged := make([]trace.Step, 0, len(t.Steps)+len(combined.Steps))
-		for i, s := range combined.Steps {
-			if s.Name == "wait for container" {
-				for j, c := range t.Steps {
-					c.Index = i*1000 + j
-					merged = append(merged, c)
-				}
-			}
-			s.Index = i * 1000
-			merged = append(merged, s)
-		}
-		combined.Steps = merged
-	} else if os.Getenv("WARD_DEBUG") != "" {
-		fmt.Fprintln(os.Stderr, "ward: child trace:", err)
+	waitErr, how := waitContainer(rec, cmd, *timeout)
+	traceW.Close()
+	removeCgroup(childPID)
+	if staging != "" {
+		os.RemoveAll(staging)
 	}
-	combined.TotalMicros = 0
-	for _, s := range combined.Steps {
-		combined.TotalMicros += s.Micros
-	}
+
+	child, childErr := trace.ReadStream(traceR)
+	combined := merge(rec.Trace(), child, childErr)
+	combined.Limits = limits.summary(applied, cgroupPath(childPID))
 
 	printTrace(combined)
 	if *tracePath != "" {
@@ -198,15 +229,117 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "ward: trace:", err)
 		}
 	}
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			return exitErr.ExitCode()
-		}
-		fmt.Fprintln(os.Stderr, "ward:", waitErr)
-		return 1
+
+	code := 0
+	switch {
+	case how == outcomeTimedOut:
+		code = 137
+	case how == outcomeInterrupted:
+		code = 130
+	case waitErr != nil:
+		code = exitStatus(waitErr)
 	}
-	return 0
+	if limits.requested() && !applied {
+		fmt.Fprintln(os.Stderr, "ward: the requested limits were not applied; the trace records which write failed")
+		if code == 0 {
+			code = 125
+		}
+	}
+	return code
+}
+
+type outcome int
+
+const (
+	outcomeExited outcome = iota
+	outcomeTimedOut
+	outcomeInterrupted
+)
+
+// waitContainer waits for the payload, and on --timeout or a signal it kills
+// the container's PID 1 (which takes the whole PID namespace with it) instead
+// of leaving an orphan behind.
+func waitContainer(rec *trace.Recorder, cmd *exec.Cmd, timeout time.Duration) (error, outcome) {
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	var expiry <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		expiry = timer.C
+	}
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+
+	record := func(err error) {
+		rec.Do("host", "wait for container", "pid "+itoa(cmd.Process.Pid), func() error { return err })
+	}
+	for {
+		select {
+		case err := <-done:
+			record(err)
+			return err, outcomeExited
+		case <-expiry:
+			rec.Note("host", "timeout", timeout.String(), "the timeout expired; ward killed the container")
+			_ = cmd.Process.Kill()
+			err := <-done
+			record(err)
+			return err, outcomeTimedOut
+		case sig := <-sigs:
+			rec.Note("host", "interrupted", sig.String(), "ward killed the container rather than leave it running")
+			_ = cmd.Process.Kill()
+			err := <-done
+			record(err)
+			return err, outcomeInterrupted
+		}
+	}
+}
+
+// exitStatus maps a payload's death to a shell-visible status: its own code,
+// or 128+N when a signal killed it.
+func exitStatus(err error) int {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+		if code := exitErr.ExitCode(); code >= 0 {
+			return code
+		}
+	}
+	return 1
+}
+
+// merge puts the container's own steps inside the host's wait, then renumbers
+// the whole run so every step has a distinct index and the trace reads in the
+// order the kernel performed it.
+func merge(host, child trace.Trace, childErr error) trace.Trace {
+	steps := make([]trace.Step, 0, len(host.Steps)+len(child.Steps)+1)
+	for _, s := range host.Steps {
+		if s.Name == "wait for container" {
+			steps = append(steps, child.Steps...)
+		}
+		steps = append(steps, s)
+	}
+	if childErr != nil {
+		steps = append(steps, trace.Step{
+			Phase:  "container",
+			Name:   "child trace",
+			Detail: "not received",
+			OK:     false,
+			Note:   childErr.Error(),
+		})
+	}
+	out := host
+	out.Steps = steps
+	out.SumMicros = 0
+	for i := range out.Steps {
+		out.Steps[i].Index = i
+		out.SumMicros += out.Steps[i].Micros
+	}
+	return out
 }
 
 func fail(rec *trace.Recorder, path, msg string) int {
@@ -241,7 +374,7 @@ func printTrace(t trace.Trace) {
 		}
 		fmt.Fprintf(os.Stderr, "  %-9s %-26s %7dus  %s %s\n", s.Phase, s.Name, s.Micros, mark, detail)
 	}
-	fmt.Fprintf(os.Stderr, "  total %dus\n\n", t.TotalMicros)
+	fmt.Fprintf(os.Stderr, "  wall %dus  sum of steps %dus\n\n", t.TotalMicros, t.SumMicros)
 }
 
 func kernelRelease() string {

@@ -16,11 +16,13 @@ jobs:
           cache: false
       - name: allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: vet
         run: go vet ./...
       - name: test
         run: go test ./... -v
-      - name: integration (real namespaces)
-        run: go test -run TestRunIsolatesThePayload -v ./...
+      - name: race
+        run: go test -race ./...
       - name: build
         run: CGO_ENABLED=0 go build -trimpath -o bin/ward . && ./bin/ward version

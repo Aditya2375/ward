@@ -18,7 +18,10 @@ test:
 	go vet ./...
 	go test ./...
 
-site:
+# Re-records the live page from this machine: the runs, the timings, the code
+# snippets and the README's step and timing tables. Fails if a quoted snippet no
+# longer matches the source.
+site: build
 	python3 tools/build-site.py
 
 clean:

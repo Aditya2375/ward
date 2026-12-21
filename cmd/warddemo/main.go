@@ -4,7 +4,9 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -53,7 +55,23 @@ func main() {
 	fmt.Println("cap_permitted: " + fmt.Sprintf("%016x", perm))
 	fmt.Println("tmp_private: " + tmpIsTmpfs)
 	fmt.Println("proc_mounted: " + procMounted)
+	// The interfaces the payload can see. Without --net these are the host's,
+	// which is the point: ward does not isolate the network unless asked.
+	fmt.Println("interfaces: " + interfaceNames())
 	fmt.Println("argv: " + strings.Join(os.Args, " "))
+}
+
+func interfaceNames() string {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return "unknown"
+	}
+	names := make([]string, 0, len(ifs))
+	for _, i := range ifs {
+		names = append(names, i.Name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
 }
 
 // capabilities reads the process's own capability sets with capget(2).

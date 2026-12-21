@@ -21,6 +21,14 @@ type Step struct {
 	Note   string `json:"note,omitempty"`
 }
 
+// Limits says what was asked of the cgroup and whether it took effect. A run
+// that reports applied false ran without the limit it was given.
+type Limits struct {
+	Requested map[string]string `json:"requested,omitempty"`
+	Applied   bool              `json:"applied"`
+	Detail    string            `json:"detail,omitempty"`
+}
+
 // Trace is the full record of one ward run.
 type Trace struct {
 	WardVersion string    `json:"ward_version"`
@@ -31,8 +39,10 @@ type Trace struct {
 	Rootfs      string    `json:"rootfs"`
 	Command     []string  `json:"command"`
 	Steps       []Step    `json:"steps"`
+	Limits      *Limits   `json:"limits,omitempty"`
 	Started     time.Time `json:"started"`
-	TotalMicros int64     `json:"total_us"`
+	TotalMicros int64     `json:"wall_us"`
+	SumMicros   int64     `json:"sum_us"`
 }
 
 // Recorder accumulates steps.
@@ -85,10 +95,16 @@ func (r *Recorder) Note(phase, name, detail, note string) {
 	})
 }
 
-// Trace finishes and returns the record.
+// Trace finishes and returns the record. Wall time is the run; the sum of the
+// steps is reported separately because the container's steps happen inside the
+// host's wait and must not be counted twice.
 func (r *Recorder) Trace() Trace {
 	out := r.t
 	out.TotalMicros = time.Since(r.start).Microseconds()
+	out.SumMicros = 0
+	for _, s := range out.Steps {
+		out.SumMicros += s.Micros
+	}
 	sort.SliceStable(out.Steps, func(i, j int) bool { return out.Steps[i].Index < out.Steps[j].Index })
 	return out
 }

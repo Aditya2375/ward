@@ -3,9 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ward — a container runtime from scratch</title>
+<title>Ward: a container runtime from scratch</title>
 <meta name="description" content="Ward builds a container from scratch in Go: user, PID, UTS, mount and IPC namespaces, pivot_root, a private /tmp, cgroup v2 limits and a full capability drop, with every step timed.">
 <meta name="color-scheme" content="light">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Ward: a container runtime from scratch">
+<meta property="og:description" content="clone(2), pivot_root(2), cgroup v2 and capset(2), written out in Go. Every step timed, every number from a real run, and the parts ward does not have are named on the page.">
+<meta property="og:url" content="https://aditya2375.github.io/ward/">
+<meta property="og:image" content="https://aditya2375.github.io/ward/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Ward: a container runtime from scratch">
+<meta name="twitter:description" content="clone(2), pivot_root(2), cgroup v2 and capset(2), written out in Go, with every step timed.">
+<meta name="twitter:image" content="https://aditya2375.github.io/ward/og.png">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Instrument+Serif:ital@0;1&family=Newsreader:ital,opsz,wght@0,6..72,300..600;1,6..72,300..500&display=swap" rel="stylesheet">
@@ -14,7 +26,7 @@
 <body>
 <header class="masthead">
   <div class="shell masthead__inner">
-    <span class="mark">Ward <span class="mark__version" id="version">1.0.0</span></span>
+    <span class="mark">Ward <span class="mark__version" id="version">1.1.0</span></span>
     <span class="masthead__line">a container runtime from scratch</span>
     <a class="masthead__link" href="https://github.com/Aditya2375/ward" rel="noopener">source ↗</a>
   </div>
@@ -29,15 +41,15 @@
         Ward is a container runtime written from scratch in Go, with nothing hidden behind Docker.
         It clones a process into its own user, PID, UTS, mount and IPC namespaces, pivots it into a
         root filesystem, mounts a private <code>/tmp</code>, drops every capability it holds, and
-        executes the payload as PID&nbsp;1. Every step is timed, and every number on this page came
-        from a real run on a real kernel.
+        executes the payload as PID&nbsp;1. Every step is timed, and every measured number on this
+        page came from a real run on a real kernel.
       </p>
       <dl class="stats" id="stats"></dl>
     </div>
     <figure class="terminal" aria-label="What the payload reported about itself">
       <div class="terminal__bar"><span></span><span></span><span></span><em>ward-demo, inside the container</em></div>
       <pre class="terminal__body" id="terminal"></pre>
-      <figcaption>The payload's own report, unedited. It read each value from the kernel: <code>capget(2)</code>, <code>statfs(2)</code>, <code>gethostname(2)</code>.</figcaption>
+      <figcaption>The payload's own report, unedited. It read each value from the kernel: <code>capget(2)</code>, <code>statfs(2)</code>, <code>gethostname(2)</code>, <code>net.Interfaces()</code>.</figcaption>
     </figure>
   </section>
 
@@ -46,19 +58,19 @@
       <span class="chapter__num">01</span>
       <div>
         <h2>The run, step by step</h2>
-        <p class="chapter__sub">Fourteen recorded steps, ordered as the kernel performed them. Pick a step; the code on the right is the code that ran, quoted from the file at the line shown.</p>
+        <p class="chapter__sub"><span id="stepCount">17</span> recorded steps, ordered as the kernel performed them. Pick a step; the code on the right is quoted from the file at the line shown, and <code>make site</code> fails if a quote drifts from the source.</p>
       </div>
     </header>
-    <div class="runbar" id="runbar" aria-hidden="true"></div>
+    <div class="runbar" id="runbar" role="group" aria-label="Recorded steps"></div>
     <div class="player">
-      <ol class="steps" id="steps" role="tablist" aria-label="Recorded steps"></ol>
-      <div class="detail" id="detail">
+      <ol class="steps" id="steps" aria-label="Recorded steps"></ol>
+      <div class="detail" id="detail" aria-live="polite">
         <div class="detail__head">
           <h3 id="detailTitle"></h3>
           <span class="detail__time" id="detailTime"></span>
         </div>
         <p class="detail__what" id="detailWhat"></p>
-        <div class="code">
+        <div class="code" id="detailCode">
           <div class="code__bar"><span id="codeFile"></span><span id="codeLine"></span></div>
           <pre id="codeBody"></pre>
         </div>
@@ -80,7 +92,7 @@
       <thead><tr><th>fact</th><th>on the host</th><th>inside the container</th></tr></thead>
       <tbody></tbody>
     </table>
-    <p class="footnote">No value in this table is a promise from the code. Each one was read by the payload with <code>gethostname(2)</code>, <code>getpid(2)</code>, <code>capget(2)</code> or <code>statfs(2)</code>, or by the host with <code>uname(2)</code> and <code>getuid(2)</code>.</p>
+    <p class="footnote">No value in this table is a promise from the code. Each one was read by the payload with <code>gethostname(2)</code>, <code>getpid(2)</code>, <code>capget(2)</code>, <code>statfs(2)</code> or <code>net.Interfaces()</code>, or by the host with <code>uname(2)</code> and <code>getuid(2)</code>. The network row is the one that shows the limit: ward does not create a network namespace unless you pass <code>--net</code>, so the payload sees the host's stack.</p>
   </section>
 
   <section class="chapter shell" id="limits">
@@ -88,7 +100,7 @@
       <span class="chapter__num">03</span>
       <div>
         <h2>Limits, and what happens when they are refused</h2>
-        <p class="chapter__sub">A container is also a cgroup. Ward writes <code>memory.max</code>, <code>pids.max</code> and <code>cpu.max</code> into a cgroup v2 directory it creates for the container, then attaches the PID.</p>
+        <p class="chapter__sub">A container is also a cgroup. Ward writes <code>memory.max</code>, <code>pids.max</code> and <code>cpu.max</code> into a cgroup v2 directory it creates for the container, attaches the PID, and only then releases the payload, so nothing runs before its limits do.</p>
       </div>
     </header>
     <div class="split">
@@ -108,12 +120,13 @@
       </div>
       <div class="refusal">
         <h3>The honest case</h3>
-        <p>On this host the cgroup directory is not delegated, so the write fails. Ward records the refusal, marks the step failed, and keeps going — a limit that silently did not apply would be worse than no limit.</p>
+        <p id="refuseIntro"></p>
         <div class="code code--small">
           <div class="code__bar"><span id="refuseFile">cgroup.go</span><span></span></div>
           <pre id="refuseBody"></pre>
         </div>
         <p class="refusal__trace" id="refuseTrace"></p>
+        <p class="refusal__exit" id="refuseExit"></p>
       </div>
     </div>
   </section>
@@ -144,9 +157,16 @@ make rootfs                       <span class="c"># builds ward and a rootfs wit
 ./bin/ward run --rootfs /tmp/ward-rootfs --hostname ward-demo \
   --memory 64M --pids 32 --cpu 50000/100000 --trace /tmp/trace.json
 
-go test ./...                     <span class="c"># unit tests, plus one that runs a real container</span></pre>
+go test ./...                     <span class="c"># unit tests, plus ones that run real containers</span>
+make site                         <span class="c"># re-records every number and every snippet on this page</span></pre>
     </div>
-    <p class="footnote">The integration test builds the payload, assembles a rootfs in a temp directory, runs ward, and asserts on what the payload reported: PID 1, its own hostname, a zeroed capability set, a private <code>/tmp</code>. It skips itself, loudly, on a host that forbids user namespaces.</p>
+    <p class="footnote">The integration tests build the payload, assemble a rootfs in a temp directory, run ward, and assert on what the payload reported: PID 1, its own hostname, a zeroed capability set, a private <code>/tmp</code>. They skip themselves, loudly, on a host that forbids user namespaces.</p>
+    <p class="footnote">A run whose limits were refused still executes the payload, but it exits <code>125</code> and says so, so a script cannot mistake it for a limited run. The payload's own status passes through, and a payload killed by signal N exits <code>128+N</code>.</p>
+
+    <div class="trace">
+      <div class="code__bar"><span>the trace, one line per step</span><span id="traceKernel"></span></div>
+      <pre id="traceBody"></pre>
+    </div>
   </section>
 </main>
 
@@ -156,8 +176,12 @@ go test ./...                     <span class="c"># unit tests, plus one that ru
     <span id="footKernel"></span>
     <a href="https://github.com/Aditya2375/ward" rel="noopener">github.com/Aditya2375/ward</a>
   </div>
-  <p class="footer__note">Traces captured 21 December 2026. Timings are wall clock on one machine and will differ on yours; the step order will not.</p>
+  <p class="footer__note">Traces captured <span id="footDate"></span>. Timings are wall clock on one machine and will differ on yours; the step order will not.</p>
 </footer>
+
+<noscript>
+  <p class="shell">This page is drawn from a recorded run, so it needs JavaScript. The short version: ward clones a process into five namespaces, pivots it into a root filesystem, mounts a private /tmp, applies cgroup v2 limits, drops every capability, and executes the payload as PID 1. Source and README: <a href="https://github.com/Aditya2375/ward">github.com/Aditya2375/ward</a>.</p>
+</noscript>
 
 <script src="data.js"></script>
 <script src="app.js"></script>
