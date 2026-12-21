@@ -101,7 +101,7 @@ func TestRunIsolatesThePayload(t *testing.T) {
 	cmd := exec.Command(ward, "run", "--rootfs", rootfs, "--hostname", "ward-test", "--trace", tracePath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		if strings.Contains(string(out), "operation not permitted") {
+		if strings.Contains(string(out), "operation not permitted") || strings.Contains(string(out), "permission denied") {
 			t.Skipf("this host does not allow unprivileged user namespaces: %s", out)
 		}
 		t.Fatalf("ward run: %v\n%s", err, out)
